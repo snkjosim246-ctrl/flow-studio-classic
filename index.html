@@ -5521,7 +5521,8 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
         ["grid", /\bgrid\b|blueprint|checkerboard/],
         ["fluid", /smoke|ink in water|fluid|liquid/],
         ["ribbons", /silk ribbons?|copper ribbons?|golden ribbons?|metallic ribbons?|flowing ribbons?|ribbon background|ribbons background/],
-        ["gradient flow", /aurora|northern lights|gradient flow|flowing gradient|silk/]
+        ["aurora", /aurora|northern lights/],
+        ["gradient flow", /gradient flow|flowing gradient|silk/]
       ];
       for (const [name, re] of rules) if (re.test(p)) return name;
       return null;
@@ -5529,7 +5530,19 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
 
     // Offline / No-key smart fallback parser so app always works out of the box
     function localFallbackParams(promptText, baseParams = SAMPLE_PARAMS) {
-      const p = promptText.toLowerCase();
+      /* CLASSIC FIX (Phase-2 self-test): negation-clean the text before
+         the colour chain. The plain substring chain applied the colour
+         named under "no" ("no blue" rendered BLUE particles) and had
+         no pink/red/silver/teal branches at all. Colour words named
+         under no/not/without/never/remove, after "instead of", or as
+         the old colour in "replace X with Y" are blanked first. */
+      let p = promptText.toLowerCase();
+      const NEG_COLS = ["blue", "cyan", "purple", "violet", "gold", "golden", "amber", "green", "emerald", "pink", "red", "silver", "teal", "grey", "gray", "white", "black", "orange", "yellow", "magenta"];
+      for (const c of NEG_COLS) {
+        p = p.replace(new RegExp("(\\b(?:no|not|without|never|remove|exclude)\\s+(?:the\\s+|any\\s+)?(?:[a-z]+\\s+){0,3}?)\\b" + c + "\\b", "g"), (m, pre) => pre + " ".repeat(c.length));
+        p = p.replace(new RegExp("\\b(?:instead of|rather than)\\s+(?:the\\s+)?" + c + "\\b", "g"), m => " ".repeat(m.length));
+        p = p.replace(new RegExp("\\b(?:replace|change|swap)\\s+(?:the\\s+)?" + c + "\\b(?=\\s+(?:with|to)\\b)", "g"), m => " ".repeat(m.length));
+      }
       const next = { ...baseParams };
       // v3.0.1: the shared shape helper decides first — the exact same
       // helper the sanitize cross-check uses, so fallback and AI-override
@@ -5553,11 +5566,15 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
       else if (p.includes("grid") || p.includes("cyber") || p.includes("matrix")) next.pattern = "grid";
       else if (p.includes("party")) next.pattern = "confetti";
 
-      if (p.includes("blue") || p.includes("cyan")) { next.primaryColor = "#0ab9f5"; next.bgColor = "#061024"; next.accentColor = "#7dd3fc"; }
-      else if (p.includes("purple") || p.includes("violet")) { next.primaryColor = "#a855f7"; next.bgColor = "#0e0821"; next.accentColor = "#0ab9f5"; }
-      else if (p.includes("gold") || p.includes("warm") || p.includes("amber")) { next.primaryColor = "#f59e0b"; next.bgColor = "#171006"; next.accentColor = "#fde68a"; }
-      else if (p.includes("green") || p.includes("emerald")) { next.primaryColor = "#10b981"; next.bgColor = "#051711"; next.accentColor = "#6ee7b7"; }
-      else if (p.includes("monochrome") || p.includes("grey") || p.includes("charcoal")) { next.primaryColor = "#d4d4d8"; next.bgColor = "#141417"; next.accentColor = "#f4f4f5"; }
+      if (p.includes("blue") || p.includes("cyan")) { next.primaryColor = "#0ab9f5"; next.secondaryColor = "#1d4ed8"; next.bgColor = "#061024"; next.accentColor = "#7dd3fc"; }
+      else if (p.includes("purple") || p.includes("violet")) { next.primaryColor = "#a855f7"; next.secondaryColor = "#6d28d9"; next.bgColor = "#0e0821"; next.accentColor = "#c4b5fd"; }
+      else if (p.includes("gold") || p.includes("warm") || p.includes("amber")) { next.primaryColor = "#f59e0b"; next.secondaryColor = "#b45309"; next.bgColor = "#171006"; next.accentColor = "#fde68a"; }
+      else if (p.includes("green") || p.includes("emerald")) { next.primaryColor = "#10b981"; next.secondaryColor = "#065f46"; next.bgColor = "#051711"; next.accentColor = "#6ee7b7"; }
+      else if (p.includes("pink")) { next.primaryColor = "#ec4899"; next.secondaryColor = "#be185d"; next.bgColor = "#1d0a14"; next.accentColor = "#f9a8d4"; }
+      else if (p.includes("red") || p.includes("crimson")) { next.primaryColor = "#ef4444"; next.secondaryColor = "#991b1b"; next.bgColor = "#0d0505"; next.accentColor = "#fca5a5"; }
+      else if (p.includes("silver")) { next.primaryColor = "#e2e8f0"; next.secondaryColor = "#94a3b8"; next.bgColor = "#111318"; next.accentColor = "#f8fafc"; }
+      else if (p.includes("teal") || p.includes("turquoise")) { next.primaryColor = "#14b8a6"; next.secondaryColor = "#0f766e"; next.bgColor = "#04120f"; next.accentColor = "#99f6e4"; }
+      else if (p.includes("monochrome") || p.includes("grey") || p.includes("charcoal")) { next.primaryColor = "#d4d4d8"; next.secondaryColor = "#52525b"; next.bgColor = "#141417"; next.accentColor = "#f4f4f5"; }
 
       if (p.includes("slow")) next.speed = 1;
       if (p.includes("fast")) next.speed = 2;
