@@ -4843,10 +4843,11 @@
               continue;
             }
             if (res.status >= 500) {
-              // v4.3.5: a busy server is not a dead end — brief pause,
-              // then the next candidate.
+              // v4.3.5: a busy server is not a dead end — fall through
+              // to the next candidate. v4.3.10 SPEED: no pause first —
+              // a 503 is a capacity verdict, and the old 700ms wait per
+              // dead model was pure dead time in every chain walk.
               lastError = new Error(`Gemini API error (${res.status})`);
-              await new Promise(r => setTimeout(r, 700));
               continue;
             }
             if (res.status === 403 || (res.status === 400 && /api key not valid|API_KEY_INVALID/i.test(errText))) {
@@ -4903,6 +4904,10 @@
     //    is thrown only when every candidate has failed.
     //  - a 5xx from a model is retried on the SAME model after 1.5s and
     //    then 4s before moving on (busy windows are usually brief).
+    //    v4.3.10: superseded for 503 by the fail-fast rule in the loop
+    //    below (one short retry remains for other 5xx), and Code Mode
+    //    now races the top-3 candidates in parallel before this serial
+    //    walk is ever reached (see raceCodeCandidates).
     //  - the model that answers successfully is remembered as the code
     //    model (flow_studio_code_model) and goes first next time.
     // An optional imageDataUrl attaches one image part (Reference mode).
@@ -4921,7 +4926,108 @@
     // which model actually produced the accepted code ("AI code by …").
     let codeGenStatusHook = null;
     let lastCodeModel = null;
-    async function callGeminiText(promptText, { maxOutputTokens = 16384, strongFirst = false, imageDataUrl = null } = {}) {
+
+    // v4.3.10 SPEED: parallel race for Code Mode. Fires ONE single-try
+    // request per pooled model at the same time and takes the first reply
+    // that passes the caller's validation; the losers are aborted. This
+    // turns generation time into the FASTEST pooled model's time instead
+    // of a serial walk (measured 2026-12-08: real code-call latencies
+    // ranged 4.5s–33s across the chain, and a capacity-dead first choice
+    // could burn 3 retries + backoff — or one 30–40s slow 503 — before
+    // the next model was even asked). Outcomes:
+    //   { kind: "ok", text, model }      — a validated winner
+    //   { kind: "invalid", text, model } — models answered but none
+    //     validated; text is the first complete reply, so the caller's
+    //     patch-retry loop sees a failure exactly as it did serially
+    //   { kind: "fatal", error }         — a key-shaped error (400/403)
+    //     was seen and nothing succeeded: the key is the problem
+    //   { kind: "fallback", ... }        — every racer failed at
+    //     transport level; the caller continues into the serial chain
+    async function raceCodeCandidates(pool, parts, apiKey, maxOutputTokens, validate) {
+      const agg = { sawQuota: false, networkFails: 0, lastError: null, fatal: null, firstInvalid: null, settled: 0 };
+      return await new Promise((resolve) => {
+        let finished = false;
+        const finish = (val) => { if (!finished) { finished = true; resolve(val); } };
+        const controllers = new Map();
+        const eliminate = () => {
+          agg.settled++;
+          if (agg.settled < pool.length || finished) return;
+          if (agg.firstInvalid) return finish({ kind: "invalid", text: agg.firstInvalid.text, model: agg.firstInvalid.model });
+          if (agg.fatal) return finish({ kind: "fatal", error: agg.fatal });
+          finish({ kind: "fallback", sawQuota: agg.sawQuota, networkFails: agg.networkFails, lastError: agg.lastError });
+        };
+        for (const model of pool) {
+          const ctl = new AbortController();
+          controllers.set(model, ctl);
+          const timer = setTimeout(() => ctl.abort(), 60000);
+          (async () => {
+            try {
+              const res = await fetch(geminiUrl(model, apiKey), {
+                method: "POST",
+                headers: geminiHeaders(apiKey),
+                signal: ctl.signal,
+                body: JSON.stringify({
+                  contents: [{ parts }],
+                  generationConfig: { temperature: 0.7, maxOutputTokens }
+                })
+              });
+              if (!res.ok) {
+                const errText = await res.text().catch(() => "");
+                if (res.status === 429) {
+                  // Per-model quota — remember it for today; other racers
+                  // hold their own allowance and may still win.
+                  agg.sawQuota = true;
+                  markModelQuotaDead(model);
+                  agg.lastError = new Error(`Gemini API error (429): ${errText.slice(0, 120)}`);
+                  return;
+                }
+                if (res.status === 400 || res.status === 403) {
+                  setKeyStatus("invalid", `HTTP ${res.status}`);
+                  agg.fatal = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 120)}`);
+                  return;
+                }
+                // 404 / 5xx / anything else — this racer is simply out.
+                agg.lastError = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 120)}`);
+                return;
+              }
+              const data = await res.json();
+              const respParts = data?.candidates?.[0]?.content?.parts || [];
+              const rawText = respParts
+                .filter(p => p && p.thought !== true && typeof p.text === "string")
+                .map(p => p.text)
+                .join("");
+              if (!rawText.trim()) {
+                agg.lastError = new Error("Model returned an empty reply");
+                if (!agg.firstInvalid) agg.firstInvalid = { text: rawText, model };
+                return;
+              }
+              let ok = true;
+              if (validate) { try { ok = !!validate(rawText); } catch (e) { ok = false; } }
+              if (ok) {
+                for (const [m, c] of controllers) if (m !== model) { try { c.abort(); } catch (e) { /* already done */ } }
+                finish({ kind: "ok", text: rawText, model });
+                return;
+              }
+              if (!agg.firstInvalid) agg.firstInvalid = { text: rawText, model };
+            } catch (e) {
+              if (e && e.name === "AbortError") {
+                // Winner-abort (finish already ran) or this racer's own
+                // 60s timeout — either way it is out of the race.
+                if (!finished) agg.lastError = new Error(`Model ${model} timed out`);
+                return;
+              }
+              agg.networkFails++;
+              agg.lastError = new Error("No internet connection.");
+            } finally {
+              clearTimeout(timer);
+              if (!finished) eliminate();
+            }
+          })();
+        }
+      });
+    }
+
+    async function callGeminiText(promptText, { maxOutputTokens = 16384, strongFirst = false, imageDataUrl = null, validate = null } = {}) {
       const apiKey = getApiKey();
       if (!apiKey) {
         throw new Error("NO_API_KEY");
@@ -4936,6 +5042,27 @@
       let sawQuota = false;
       let networkFails = 0;
       const candidates = strongFirst ? await getCodeModelCandidates() : await getModelCandidates();
+      // v4.3.10 SPEED: Code Mode races the top-3 candidates in parallel
+      // first (see raceCodeCandidates). Only a transport-level sweep —
+      // every racer busy, quota-spent or unreachable — falls through to
+      // the serial chain walk below, which is unchanged as the safety net.
+      if (strongFirst && candidates.length > 1) {
+        if (codeGenStatusHook) { try { codeGenStatusHook(candidates[0]); } catch (e) { /* status hook must never break generation */ } }
+        const race = await raceCodeCandidates(candidates.slice(0, 3), parts, apiKey, maxOutputTokens, validate);
+        if (race.kind === "fatal") throw race.error;
+        if (race.kind === "ok" || race.kind === "invalid") {
+          if (keyStatus.model !== race.model) setKeyStatus(keyStatus.status === "unset" ? "valid" : keyStatus.status, "", race.model);
+          lastCodeModel = race.model;
+          window.__lastCodeModel = race.model;
+          try { localStorage.setItem("flow_studio_code_model", race.model); } catch (e) { /* best-effort */ }
+          return race.text;
+        }
+        // kind === "fallback": fold the race's findings into the serial
+        // walk's bookkeeping, then let it try the full list.
+        if (race.sawQuota) sawQuota = true;
+        if (race.networkFails) networkFails += race.networkFails;
+        if (race.lastError) lastError = race.lastError;
+      }
       for (const model of candidates) {
         if (strongFirst && codeGenStatusHook) {
           try { codeGenStatusHook(model); } catch (e) { /* a broken status hook must never break generation */ }
@@ -5006,8 +5133,16 @@
             if (res.status >= 500 && res.status < 600) {
               lastError = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 120)}`);
               if (!strongFirst) throw lastError;
-              if (tryN < maxTries) { await sleep(tryN === 1 ? 1500 : 4000); continue; }
-              break; // retries exhausted — next candidate
+              // v4.3.10 SPEED: a 503 is a capacity verdict, not a
+              // transient blip — immediately retrying the same model
+              // only burns backoff (measured: the old 3-try ladder cost
+              // ~5.5s per dead model before the next was even asked,
+              // and a slow 503 can itself take 30–40s to arrive). Move
+              // straight to the next candidate. Other 5xx errors get
+              // ONE short retry, as busy windows there are usually brief.
+              if (res.status === 503) break;
+              if (tryN < 2) { await sleep(1500); continue; }
+              break; // retry exhausted — next candidate
             }
             if (res.status === 400 || res.status === 403) setKeyStatus("invalid", `HTTP ${res.status}`);
             throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 120)}`);
@@ -5497,7 +5632,7 @@ Composing screens and data displays: when the description asks for a screen, pan
       for (let attempt = 1; attempt <= 3; attempt++) {
         let rawText;
         try {
-          rawText = await callGeminiText(buildCodeInstruction(promptText, prevCode, changeReq, failReason, failCode, refMode), { maxOutputTokens: 16384, strongFirst: true, imageDataUrl });
+          rawText = await callGeminiText(buildCodeInstruction(promptText, prevCode, changeReq, failReason, failCode, refMode), { maxOutputTokens: 16384, strongFirst: true, imageDataUrl, validate: (raw) => validateAnimCode(stripCodeFences(raw)).ok });
         } catch (e) {
           lastCodeFailKind = /429|quota/i.test((e && e.message) || "") ? "quota" : "transport";
           window.__lastCodeFailKind = lastCodeFailKind;
@@ -8252,9 +8387,14 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           updateFooterTitle();
 
           // 2) Metadata (AI when allowed, else the built-in generator).
-          setRow(i, "🏷", "metadata…");
-          const meta = await buildProductionMetadata(promptText, state.params, gateOk);
-          state.lastMeta = { ...meta };
+          // v4.3.10 SPEED: metadata depends only on the prompt + params,
+          // NOT on the rendered frames — so its Gemini call now runs
+          // CONCURRENTLY with the render below instead of before it,
+          // hiding its latency (seconds per item on the real API)
+          // inside the render time the user is already waiting for.
+          setRow(i, "🏷", "metadata + render…");
+          const metaPromise = buildProductionMetadata(promptText, state.params, gateOk);
+          metaPromise.catch(() => {}); // awaited below; this only silences the unhandled-rejection warning if the render throws first
 
           // 3) Render at the current Export settings (same engine and
           // safeguards as a normal render; no legacy real-time fallback).
@@ -8262,6 +8402,8 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           setRow(i, "🎬", `rendering ${settings.width}×${settings.height}…`);
           const result = await runRender(settings, { allowLegacy: false });
           if (!result || !result.blob) throw new Error("Render returned no file");
+          const meta = await metaPromise;
+          state.lastMeta = { ...meta };
 
           // 4) Embed the metadata into the MP4, then ZIP it with sidecars.
           let videoBlob = result.blob;
