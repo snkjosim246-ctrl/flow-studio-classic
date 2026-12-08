@@ -1500,12 +1500,13 @@
           <span class="val" id="queueCount">0 queued</span>
         </div>
         <div id="queueList" style="display:flex;flex-direction:column;gap:6px;"></div>
+        <div id="libBatchList" style="display:flex;flex-direction:column;gap:6px;"></div>
         <div class="btn-row">
           <button class="btn-secondary" id="btnAddToQueue">＋ Add current to queue</button>
           <button class="btn-secondary" id="btnRenderQueue">▶ Render queue</button>
           <button class="btn-secondary" id="btnClearQueue">Clear</button>
         </div>
-        <p style="font-size:11px;color:var(--text-muted);">Queued renders run one after another with each item's saved settings. Each finished video gets a Save button here; the creation itself stays in your Library as usual.</p>
+        <p style="font-size:11px;color:var(--text-muted);">Queued renders run one after another with each item's saved settings. Each finished video is saved to your device automatically, the moment it finishes — no end-of-batch save step, so a failed item never loses the ones before it. The Save button on a row is only a backup if an auto-save reports a problem.</p>
       </section>
 
       <!-- v4.2: Production mode — compact on/off toggle opens the panel -->
@@ -1518,7 +1519,7 @@
           </label>
         </div>
         <div id="prodPanel" style="display:none;flex-direction:column;gap:10px;">
-          <p style="font-size:11px;color:var(--text-muted);">One prompt per line. For each line the app generates the motion (AI when the key allows, built-in engine otherwise), builds stock metadata, renders at the Export settings above, embeds the metadata INTO the MP4, and downloads one ZIP per item (video + metadata.csv + metadata.xmp). Items run one by one — a failure never stops the rest. Keep this tab open while it works.</p>
+          <p style="font-size:11px;color:var(--text-muted);">One prompt per line. For each line the app generates the motion (AI when the key allows, built-in engine otherwise), builds stock metadata, renders at the Export settings above, embeds the metadata INTO the MP4, and saves one ZIP per item (video + metadata.csv + metadata.xmp) to your device the moment that item finishes. Items run one by one — a failure never stops the rest, and finished items are already saved even if you leave the app.</p>
           <textarea id="prodPrompts" rows="4" placeholder="golden particles drifting over deep blue&#10;calm ocean waves at sunset&#10;plexus network technology background"></textarea>
           <button class="btn-gradient" id="btnProductionStart">🚀 Start production</button>
           <div id="prodList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -5037,7 +5038,7 @@
         const match = String(imageDataUrl).match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
         if (match) parts.push({ inline_data: { mime_type: match[1], data: match[2] } });
       }
-      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      const sleep = (ms) => waitMsPaced(ms); // v4.3.11: chain backoff must not stretch to a throttled 60s while hidden
       let lastError = null;
       let sawQuota = false;
       let networkFails = 0;
@@ -6038,6 +6039,7 @@ User prompt: ${prompt}`;
       }
 
       btn.disabled = true;
+      flowJobStart("generate", "Create motion"); // v4.3.11
       btn.innerHTML = `<span class="spinner"></span> Generating loop...`;
       // v4.3.9: honest progress — while the fallback chain walks, the
       // button names the model currently being tried instead of showing
@@ -6128,6 +6130,7 @@ User prompt: ${prompt}`;
         await saveCurrentCreation(prompt);
         showToast(`AI failed (${err.message}) — built with the built-in engine`);
       } finally {
+        flowJobEnd(); // v4.3.11
         codeGenStatusHook = null;
         btn.disabled = false;
         btn.innerHTML = `<span>✨ Create motion</span>`;
@@ -6143,6 +6146,7 @@ User prompt: ${prompt}`;
       }
 
       btn.disabled = true;
+      flowJobStart("generate", "Refine motion"); // v4.3.11
       btn.textContent = "Applying change...";
       codeGenStatusHook = (m) => { btn.textContent = `Trying ${m}…`; }; // v4.3.9: same honest progress as Create
 
@@ -6185,6 +6189,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       } catch (err) {
         showToast(`Refine error: ${err.message}`);
       } finally {
+        flowJobEnd(); // v4.3.11
         codeGenStatusHook = null;
         btn.disabled = false;
         btn.textContent = "Apply change";
@@ -6548,23 +6553,50 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       });
     }
 
-    /* ---- v4.2: Library batch render --------------------------------------
-       Renders every marked creation one by one at the CURRENT export
-       settings, embeds each creation's saved metadata into its MP4, and
-       delivers ONE ZIP containing ONLY the video files — no CSV, no XMP,
-       no thumbnails. */
+    /* ---- Library batch render ------------------------------------------
+       v4.2 design (REPLACED by v4.3.11): renders accumulated in memory
+       and ONE ZIP was delivered at the very end — so if item #7 of 10
+       stuck, or the app was killed mid-batch, the 6 finished videos
+       were lost with it, because nothing had been saved yet.
+       v4.3.11 PER-ITEM AUTO-SAVE: every marked creation is rendered one
+       by one at the CURRENT export settings, its saved metadata is
+       embedded into its MP4, and the finished file is written to the
+       device IMMEDIATELY via saveBlobToDevice — before the next item
+       starts. Each item has its own status row (rendering → 💾 saved
+       with its filename / ❌ failed with the reason). Saved items are
+       final: no later failure, and no app kill, can unsave them. There
+       is deliberately no ZIP and no end-of-batch save step anymore. */
     async function renderSelectedLibrary() {
       if (state.rendering) { showToast("A render is already running."); return; }
       const items = (state.creations || []).filter(c => state.libSelected.has(c.id));
       if (!items.length) { showToast("Mark at least one creation first."); return; }
+      flowJobStart("render", "Library batch render"); // v4.3.11: the WHOLE batch is one shell job
       switchTab("export");
-      const files = [];
-      let done = 0;
-      for (const item of items) {
+      const listEl = document.getElementById("libBatchList");
+      if (listEl) listEl.innerHTML = "";
+      const rows = items.map((item) => {
+        if (!listEl) return null;
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:8px;align-items:center;font-size:12px;color:var(--text-muted);background:#0d0b1f;border:1px solid var(--border-subtle);border-radius:10px;padding:8px 10px;";
+        row.innerHTML = `<span class="lib-state">⏳</span><span class="lib-label" style="flex:1;"></span><span class="lib-note"></span>`;
+        row.querySelector(".lib-label").textContent = (item.title || "Untitled").slice(0, 60);
+        listEl.appendChild(row);
+        return row;
+      });
+      const setRow = (i, icon, note) => {
+        const row = rows[i];
+        if (!row) return;
+        row.querySelector(".lib-state").textContent = icon;
+        row.querySelector(".lib-note").textContent = note || "";
+      };
+      let done = 0, failed = 0;
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
         const settings = currentExportSettings();
         settings.params = JSON.parse(JSON.stringify(item.params || {}));
         settings.title = item.title || settings.title;
         try {
+          setRow(idx, "🎬", "rendering…");
           const result = await runRender(settings, { allowLegacy: false });
           let blob = result.blob;
           if (item.metadata && settings.format === "MP4") {
@@ -6572,28 +6604,34 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
             catch (e) { console.warn("Batch embed skipped:", e); }
           }
           const slug = (item.title || "flow-studio-loop").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "flow-studio-loop";
-          files.push({ name: `${slug}-${result.width}x${result.height}-${result.fps}fps.${settings.format.toLowerCase()}`, data: blob });
+          const fileName = `${slug}-${result.width}x${result.height}-${result.fps}fps.${settings.format.toLowerCase()}`;
+          // THE save: this item, right now, independently of every
+          // other item in the batch.
+          setRow(idx, "💾", "saving…");
+          const how = await saveBlobToDevice(blob, fileName);
           done++;
-          showToast(`Rendered ${done} / ${items.length}`);
+          setRow(idx, "✅", how === "already-saved" ? `already saved — ${fileName}` : `saved — ${fileName}`);
         } catch (e) {
-          console.warn("Library batch render failed for", item && item.id, e);
-          if (e && e.message === "RENDER_CANCELLED") break;
+          console.warn("Library batch item failed for", item && item.id, e);
+          if (e && e.message === "RENDER_CANCELLED") {
+            setRow(idx, "⏹", "cancelled");
+            break;
+          }
+          failed++;
+          setRow(idx, "❌", (e && e.message ? e.message : String(e)).slice(0, 60));
         }
       }
-      if (files.length) {
-        const zip = await createZipBlob(files);
-        downloadBlob(zip, "flow-studio-videos.zip");
-        // v4.3: ONE clear pop-up, shown only now — after EVERY selected
-        // video has finished rendering and the ZIP is on its way.
+      if (done) {
         await showChoiceModal({
           title: "✅ Videos saved",
-          text: `${files.length} video(s) rendered and saved together in one ZIP file (flow-studio-videos.zip).\nThe ZIP contains only the video files — each one carries its metadata inside the MP4.`,
+          text: `${done} video(s) were saved to your device — each one the moment it finished rendering, as its own file with its metadata inside the MP4.${failed ? `\n${failed} item(s) failed — see the list above for the reason on each.` : ""}`,
           buttons: [{ label: "OK", value: "ok" }]
         });
-      } else {
+      } else if (!failed) {
         showToast("No videos were rendered.");
       }
       buzz(20);
+      flowJobEnd(); // v4.3.11
     }
 
     /* ==========================================================================
@@ -6737,6 +6775,94 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       _wakeLock = null;
     }
 
+    /* ======================================================================
+       v4.3.11 BACKGROUND JOBS — renders + generation must keep running when
+       the app is minimised or the screen is off. Two distinct failure
+       modes, two mechanisms:
+       (1) PROCESS DEATH (shell side): the page signals job start/end over
+           the RN-style bridge; the native shell answers by holding a
+           foreground service + partial wakelock for the job's duration.
+           Signals are depth-counted HERE, so a whole batch (Production /
+           render queue / library batch) is ONE native job — the per-item
+           runRender signals nest inside the batch's own signal.
+       (2) TIMER THROTTLING (page side): a hidden page's setTimeout is
+           clamped to >= 1s (far worse under intensive throttling), which
+           strangled this render loop's setTimeout(0) yields and the
+           encoder-drain polling. A tiny Web Worker's timers are NOT
+           visibility-throttled, so while document.hidden the loop paces
+           itself from the worker heartbeat instead of timers.
+       ====================================================================== */
+    let _pacerWorker = null;
+    let _pacerWaiters = [];
+    function pacerTick() {
+      if (!_pacerWorker) {
+        try {
+          const src = "setInterval(function(){ postMessage(0); }, 20);";
+          _pacerWorker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+          _pacerWorker.onmessage = () => {
+            const w = _pacerWaiters; _pacerWaiters = [];
+            for (const r of w) r();
+          };
+        } catch (e) { _pacerWorker = null; }
+      }
+      if (!_pacerWorker) return new Promise(r => setTimeout(r, 20)); // no Worker support — best effort
+      return new Promise(r => _pacerWaiters.push(r));
+    }
+    // One loop yield: unchanged (timer) while visible; worker-paced while
+    // hidden, so frame production never waits on a throttled timer.
+    function flowYield() {
+      if (typeof document !== "undefined" && document.hidden) return pacerTick();
+      return new Promise(r => setTimeout(r, 0));
+    }
+    // setTimeout replacement that stays honest while hidden: waits at
+    // least `ms` of wall time, woken by the worker heartbeat.
+    async function waitMsPaced(ms) {
+      if (!(typeof document !== "undefined" && document.hidden)) {
+        return new Promise(r => setTimeout(r, ms));
+      }
+      const until = performance.now() + ms;
+      while (performance.now() < until) await pacerTick();
+    }
+
+    let _flowJobDepth = 0;
+    let _flowJobLastPct = -1;
+    let _flowJobWarnedNoNotif = false;
+    function flowJobPost(obj) {
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({ __flowJob: true, ...obj }));
+        }
+      } catch (e) { /* desktop browser / no shell — signals are optional */ }
+    }
+    function flowJobStart(kind, label) {
+      _flowJobDepth++;
+      if (_flowJobDepth === 1) {
+        _flowJobLastPct = -1;
+        flowJobPost({ op: "start", kind: kind || "render", label: label || "" });
+      }
+    }
+    function flowJobProgress(pct) {
+      if (_flowJobDepth <= 0) return;
+      const p = Math.max(0, Math.min(100, Math.round(pct * 100)));
+      if (p === _flowJobLastPct) return;
+      _flowJobLastPct = p;
+      flowJobPost({ op: "progress", pct: p });
+    }
+    function flowJobEnd() {
+      if (_flowJobDepth <= 0) return;
+      _flowJobDepth--;
+      if (_flowJobDepth === 0) flowJobPost({ op: "end" });
+    }
+    // The shell reports back whether notifications are granted; without
+    // them, some phones still curtail very long background jobs, so say
+    // so once — honestly — instead of pretending the guarantee is total.
+    window.__flowJobNotifyState = function (granted) {
+      if (!granted && !_flowJobWarnedNoNotif) {
+        _flowJobWarnedNoNotif = true;
+        try { showToast("Tip: allow notifications for Flow Studio — without them Android may pause long background renders."); } catch (e) { /* toast is best-effort */ }
+      }
+    };
+
     // A2: strict backpressure. Resolves only when the encoder queue has
     // drained to <= maxQueue. The "dequeue" event wakes us early; a short
     // polling loop covers browsers without the event.
@@ -6748,7 +6874,11 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
         const check = () => {
           if (done) return;
           if (encoder.encodeQueueSize <= maxQueue || state.renderCancelRequested) return finish();
-          setTimeout(check, 15);
+          // v4.3.11: while the page is hidden, setTimeout is throttled to
+          // >= 1s and would starve the encoder — re-check on the worker
+          // heartbeat instead.
+          if (document.hidden) pacerTick().then(check);
+          else setTimeout(check, 15);
         };
         try { encoder.addEventListener("dequeue", check, { once: true }); }
         catch (e) { /* dequeue event unsupported — polling still applies */ }
@@ -6774,10 +6904,39 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       return null;
     }
 
+    /* v4.3.11 BATCH GUARANTEE: every encode in the app — single render,
+       render queue, Production batch, library batch, library previews —
+       funnels through this one serializer, so there is NEVER more than
+       one live VideoEncoder, however many renders a user starts at once.
+       Items run strictly one after another, and each item's encoder is
+       fully closed inside the impl before the next item begins, so
+       encoder instances and frame memory are released between items.
+       (All batch loops already awaited each item; this closes the one
+       remaining hole — a library preview encode overlapping a user
+       render — and makes the guarantee structural rather than
+       incidental.) __encodersPeak is mirrored for diagnostics/tests. */
+    let _encodeChain = Promise.resolve();
+    let _encodersActive = 0;
+    async function renderVideoCore(settings, onProgress) {
+      let release;
+      const gate = new Promise(r => { release = r; });
+      const prev = _encodeChain;
+      _encodeChain = prev.then(() => gate);
+      await prev;
+      _encodersActive++;
+      window.__encodersPeak = Math.max(window.__encodersPeak || 0, _encodersActive);
+      try {
+        return await renderVideoCoreImpl(settings, onProgress);
+      } finally {
+        _encodersActive--;
+        release();
+      }
+    }
+
     /* Core encoder: draws every frame with the shared procedural renderer and
        streams it through the muxer. Throws errors annotated with
        err.frameNumber (A6) and err.code for capability failures. */
-    async function renderVideoCore(settings, onProgress) {
+    async function renderVideoCoreImpl(settings, onProgress) {
       // Heavy-4: callers may pass explicit width/height (library previews at
       // 480px); normal renders derive them from ratio + size as before.
       const dims = (settings.width && settings.height)
@@ -6887,7 +7046,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
           framesDone = f + 1;
 
           await waitForEncoderDrain(encoder, 2); // A2
-          if (f % 2 === 1) await new Promise(r => setTimeout(r, 0)); // A3: yield every 2 frames
+          if (f % 2 === 1) await flowYield(); // A3: yield every 2 frames (v4.3.11: worker-paced while hidden)
 
           if (f % 5 === 0 || f === totalFrames - 1) {
             const elapsed = (performance.now() - startedAt) / 1000;
@@ -6965,6 +7124,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
 
       state.rendering = true;
       state.renderCancelRequested = false;
+      flowJobStart("render", (settings && settings.title) || "Render"); // v4.3.11: shell keeps the process alive
       stopPreviewLoop(); // A1
       await acquireWakeLock(); // C15
       track.style.display = "block";
@@ -6974,6 +7134,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       status.textContent = "Preparing encoder…";
 
       const progress = (pct, f, total) => {
+        flowJobProgress(pct); // v4.3.11: the shell notification follows along
         fill.style.width = `${Math.round(pct * 100)}%`;
         status.textContent = `Rendering frame ${f} / ${total} (${Math.round(pct * 100)}%)…`;
         if (overlayText) overlayText.textContent = `Frame ${f} of ${total} — ${Math.round(pct * 100)}%`;
@@ -6999,6 +7160,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       } finally {
         state.rendering = false;
         releaseWakeLock();
+        flowJobEnd(); // v4.3.11
         cancelBtn.style.display = "none";
         startPreviewLoop(); // A1: preview restored on success, failure AND cancel
       }
@@ -7222,8 +7384,10 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
         fill.style.width = `${pct}%`;
         status.textContent = `Rendering frame ${f + 1} / ${totalFrames} (${pct}%)...`;
 
-        // Pace capture to match target frame interval
-        await new Promise(r => setTimeout(r, Math.max(8, Math.round(1000 / fps))));
+        // Pace capture to match target frame interval (v4.3.11:
+        // worker-paced while hidden — a throttled timer would stretch
+        // this real-time recorder far beyond the clip's own duration)
+        await waitMsPaced(Math.max(8, Math.round(1000 / fps)));
       }
 
       recorder.stop();
@@ -7269,7 +7433,16 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       });
     }
 
+    // v4.3.11: metadata generation is a shell job like any other
+    // generation — the wrapper keeps the start/end pairing on every
+    // exit path of the impl (which has an early return at its key gate).
     async function handleGenerateMetadata() {
+      flowJobStart("generate", "Metadata");
+      try { return await handleGenerateMetadataImpl(); }
+      finally { flowJobEnd(); }
+    }
+
+    async function handleGenerateMetadataImpl() {
       const btn = document.getElementById("btnGenerateMeta");
       const site = STOCK_SITES.find(s => s.name === state.selectedSite) || STOCK_SITES[0];
       const titleWords = Number(document.getElementById("titleWordsSlider").value);
@@ -7456,6 +7629,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       if (state.rendering) { showToast("A render is already running."); return; }
       const pending = state.renderQueue.filter(q => q.status === "Waiting");
       if (!pending.length) { showToast("Nothing waiting in the queue."); return; }
+      flowJobStart("render", "Batch render"); // v4.3.11: the WHOLE queue is one shell job
       switchTab("export");
       for (const item of pending) {
         item.status = "Rendering…";
@@ -7466,7 +7640,20 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           const result = await runRender(item.settings, { allowLegacy: false });
           item.url = URL.createObjectURL(result.blob);
           item.fileName = `${(item.settings.title || "flow-loop").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${result.width}x${result.height}-${result.fps}fps.${item.settings.format.toLowerCase()}`;
-          item.status = `Done (${(result.blob.size / 1048576).toFixed(1)} MB)`;
+          // v4.3.11 PER-ITEM AUTO-SAVE: the file is written to the device
+          // the moment THIS item finishes — there is no end-of-batch
+          // save step, so a later item's failure (or the app being
+          // killed) can never take this item's save down with it. The
+          // row's Save link stays as a manual retry if the auto-save
+          // itself reports a failure.
+          try {
+            const how = await saveBlobToDevice(result.blob, item.fileName);
+            item.status = how === "already-saved"
+              ? `💾 Saved earlier — ${item.fileName}`
+              : `💾 Saved — ${item.fileName}`;
+          } catch (saveErr) {
+            item.status = `Rendered (${(result.blob.size / 1048576).toFixed(1)} MB) — auto-save failed: ${saveErr.message}. Tap Save to retry.`;
+          }
         } catch (e) {
           item.status = e.message === "RENDER_CANCELLED" ? "Cancelled" : `Failed: ${e.message}`;
           renderQueueUI();
@@ -7474,6 +7661,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         }
         renderQueueUI();
       }
+      flowJobEnd(); // v4.3.11
       showToast("Batch queue finished");
       buzz([12, 40, 12]);
     }
@@ -8209,6 +8397,122 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     }
 
+    /* ---- v4.3.11 PER-ITEM AUTO-SAVE ------------------------------------
+       Ported from the v4.5.x page's proven save layer (the Classic base
+       had lost it: it saved ONLY via the anchor above, which a WebView
+       never turns into a file in the phone's storage).
+       saveBlobToDevice(blob, filename) is THE save path for batch work:
+       - Inside the APK, the shell's injected window.FlowSaver bridge
+         writes the file into the phone's Downloads, byte-verified
+         natively, and only then answers true. CHUNKED transfer is
+         preferred (beginSave → writeChunk × N → endSave): a render can
+         reach ~184 MB, and one base64 string for the whole file would
+         need ~245 MB of text in the WebView; the chunked path never
+         holds more than one ~1 MB slice. Chunk size is a multiple of 3
+         bytes, so every slice's base64 decodes independently and the
+         decoded chunks concatenate back into the exact original bytes.
+       - Everywhere else, a normal browser download of the single file.
+       SAVE-ONCE: a file is identified by (filename, exact byte size).
+       A confirmed save is recorded in localStorage; a later attempt
+       with the same identity returns "already-saved" instead of writing
+       a duplicate. A FAILED save is never recorded — it stays
+       retryable, and reopening the app can never claim an unsaved file
+       was saved. Batch loops call this the moment EACH item finishes:
+       no end-of-batch save step exists anymore, so a later failure (or
+       the app being killed) cannot lose work that already completed. */
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || "").split(",")[1] || "");
+        fr.onerror = () => reject(fr.error || new Error("Could not read the rendered file"));
+        fr.readAsDataURL(blob);
+      });
+    }
+
+    const FLOW_SAVE_CHUNK = 1048575; // 1 MiB − 1, divisible by 3
+    function flowSaverChunked(fs) {
+      return !!fs && typeof fs.beginSave === "function" && typeof fs.writeChunk === "function" && typeof fs.endSave === "function";
+    }
+    function hasNativeSaver() {
+      if (typeof window === "undefined" || !window.FlowSaver) return false;
+      return typeof window.FlowSaver.save === "function" || flowSaverChunked(window.FlowSaver);
+    }
+    async function saveViaChunkedBridge(fs, blob, filename) {
+      const started = await fs.beginSave(filename, blob.size);
+      if (started === false) throw new Error("The app could not start saving the file");
+      try {
+        for (let off = 0; off < blob.size; off += FLOW_SAVE_CHUNK) {
+          const slice = blob.slice(off, Math.min(off + FLOW_SAVE_CHUNK, blob.size));
+          const b64 = await blobToBase64(slice);
+          const okChunk = await fs.writeChunk(b64);
+          if (okChunk === false) throw new Error("The app stopped saving the file");
+        }
+        const done = await fs.endSave(true);
+        if (done === false) throw new Error("The app could not finish saving the file");
+      } catch (e) {
+        // Abort the partial transfer; nothing is recorded by the
+        // caller, so the file stays unsaved and retryable.
+        try { await fs.endSave(false); } catch (_) { /* best effort */ }
+        throw e;
+      }
+    }
+
+    const SAVED_FILES_KEY = "flow_studio_saved_v1";
+    let _savedFilesSet = null;
+    const _savesInFlight = new Set();
+
+    function flowSavedKey(blob, filename) {
+      return `${filename}|${blob && blob.size ? blob.size : 0}`;
+    }
+    function loadSavedFiles() {
+      if (_savedFilesSet) return _savedFilesSet;
+      _savedFilesSet = new Set();
+      try {
+        const raw = localStorage.getItem(SAVED_FILES_KEY);
+        if (raw) JSON.parse(raw).forEach(k => _savedFilesSet.add(k));
+      } catch (e) { /* storage blocked — save-once simply won't persist */ }
+      return _savedFilesSet;
+    }
+    function isFlowFileSaved(blob, filename) {
+      return loadSavedFiles().has(flowSavedKey(blob, filename));
+    }
+    function markFlowFileSaved(blob, filename) {
+      const set = loadSavedFiles();
+      set.add(flowSavedKey(blob, filename));
+      try { localStorage.setItem(SAVED_FILES_KEY, JSON.stringify([...set])); }
+      catch (e) { /* storage full/blocked — the in-page set still guards this session */ }
+    }
+
+    // Returns "native" | "download" | "already-saved"; THROWS when the
+    // save failed, so batch rows can show the real reason and the item
+    // is never marked saved on a failure.
+    async function saveBlobToDevice(blob, filename) {
+      const key = flowSavedKey(blob, filename);
+      if (loadSavedFiles().has(key) || _savesInFlight.has(key)) return "already-saved";
+      _savesInFlight.add(key);
+      try {
+        let how;
+        if (hasNativeSaver() && flowSaverChunked(window.FlowSaver)) {
+          await saveViaChunkedBridge(window.FlowSaver, blob, filename);
+          how = "native";
+        } else if (hasNativeSaver()) {
+          const b64 = await blobToBase64(blob);
+          const ok = await window.FlowSaver.save(filename, b64);
+          if (ok === false) throw new Error("The app could not save the file");
+          how = "native";
+        } else {
+          downloadBlob(blob, filename);
+          how = "download";
+        }
+        // Only a SUCCESSFUL save is remembered (the bridge returning
+        // false throws above, so a failed save never reaches this line).
+        markFlowFileSaved(blob, filename);
+        return how;
+      } finally {
+        _savesInFlight.delete(key);
+      }
+    }
+
     /* ---- Heavy-1: one-click full pipeline -----------------------------------
        Render → metadata (gated by Section B inside handleGenerateMetadata) →
        embed the metadata into the MP4 → download ONE direct video file.
@@ -8280,16 +8584,19 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           finalBlob = emb.blob;
           embeddedInMp4 = emb.embedded;
         }
-        downloadBlob(finalBlob, videoName);
+        // v4.3.11: the same device save as the batch paths — inside
+        // the APK this writes into the phone's storage via the native
+        // bridge (an anchor download never lands there from a WebView).
+        await saveBlobToDevice(finalBlob, videoName);
         if (settings.format === "MP4") {
-          setStatus(`✅ <b>Done!</b> Downloaded <b>${videoName}</b>${embeddedInMp4 ? " — 🏷 metadata embedded in the MP4 ✓" : (meta ? "" : " (metadata was skipped — check the Gemini key in Settings)")}`);
+          setStatus(`✅ <b>Done!</b> Saved <b>${videoName}</b>${embeddedInMp4 ? " — 🏷 metadata embedded in the MP4 ✓" : (meta ? "" : " (metadata was skipped — check the Gemini key in Settings)")}`);
         } else {
-          setStatus(`✅ <b>Done!</b> Downloaded <b>${videoName}</b> — metadata cannot be embedded in ${settings.format} files, so it stays saved with this creation in your Library.`);
+          setStatus(`✅ <b>Done!</b> Saved <b>${videoName}</b> — metadata cannot be embedded in ${settings.format} files, so it stays saved with this creation in your Library.`);
         }
       } catch (dlErr) {
-        console.warn("Pipeline embed/download failed, downloading the plain video:", dlErr);
-        downloadBlob(result.blob, videoName);
-        setStatus("⚠ Embedding failed on this device, so the video was downloaded on its own.");
+        console.warn("Pipeline embed/save failed, saving the plain video:", dlErr);
+        try { await saveBlobToDevice(result.blob, videoName); } catch (e) { downloadBlob(result.blob, videoName); }
+        setStatus("⚠ Embedding failed on this device, so the video was saved on its own.");
       }
       buzz(20);
     }
@@ -8329,6 +8636,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         .split("\n").map(s => s.trim()).filter(Boolean);
       if (!lines.length) { showToast("Production: write one prompt per line."); return; }
       productionRunning = true;
+      flowJobStart("render", "Production batch"); // v4.3.11: the WHOLE batch is one shell job
       const btn = document.getElementById("btnProductionStart");
       btn.disabled = true;
       const listEl = document.getElementById("prodList");
@@ -8421,9 +8729,16 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
             { name: "metadata.xmp", data: buildXmpPacket(meta) }
           ];
           const zip = await createZipBlob(files);
-          downloadBlob(zip, `${slug}-stock-package.zip`);
+          const zipName = `${slug}-stock-package.zip`;
+          // v4.3.11 PER-ITEM AUTO-SAVE: this item's package is written
+          // to the device the moment it is ready — if a later item
+          // fails, or the app is killed mid-batch, this item's file is
+          // already safe. A failed save throws into this item's catch
+          // below, so the row tells the truth (❌ with the reason)
+          // instead of claiming a download that never landed.
+          const saveHow = await saveBlobToDevice(zip, zipName);
           done++;
-          setRow(i, "✅", `${usedAI ? "AI" : "built-in"} motion${embedded ? " · 🏷 embedded" : ""} · ZIP downloaded`);
+          setRow(i, "✅", `${usedAI ? "AI" : "built-in"} motion${embedded ? " · 🏷 embedded" : ""} · ${saveHow === "already-saved" ? "ZIP already saved" : "ZIP saved"} — ${zipName}`);
         } catch (err) {
           failed++;
           console.error("Production item failed:", promptText, err);
@@ -8438,6 +8753,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       showToast(`🚀 Production done: ${done} done${failed ? `, ${failed} failed` : ""} — every ZIP has the video + metadata.`);
       buzz(20);
       productionRunning = false;
+      flowJobEnd(); // v4.3.11
       btn.disabled = false;
     }
 
