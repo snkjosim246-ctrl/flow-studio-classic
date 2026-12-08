@@ -1670,10 +1670,11 @@
           <div class="section-label">Model</div>
           <select id="geminiModelSelect">
             <option value="auto" selected>Auto (finds an available model for your key)</option>
-            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
             <option value="gemini-3.5-flash">gemini-3.5-flash</option>
-            <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
-            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
           </select>
         </div>
 
@@ -1921,8 +1922,14 @@
        live discovery is impossible. The real candidate list comes from
        discoverGeminiModels() below, which asks Google which models THIS key
        can actually use. The old chain (2.5 → 2.0 → 1.5) broke for newer keys
-       because Google retired all three for them → "Model not available". */
-    const MODEL_CHAIN = ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"];
+       because Google retired all three for them → "Model not available".
+       v4.3.9 CLASSIC FIX: the chain is now the mandated fallback order —
+       strongest answerer first, the quota-friendly Lite last. The retired
+       2.5 family (404 for current keys) is OUT of the chain entirely.
+       Real-key test 2026-12-08: gemini-3.1-flash-lite returned 503 "high
+       demand" 4/4 while gemini-3.5-flash answered — a chain that starts
+       and ends on one busy model reads to the user as "key not working". */
+    const MODEL_CHAIN = ["gemini-3.5-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite"];
     let discoveredModels = null; // session cache filled by discoverGeminiModels()
 
     // v4.2: the PRESETS table was removed with the Presets section.
@@ -4519,18 +4526,28 @@
     // B5 + v2.2: which models to try — an explicit dropdown choice wins;
     // "auto" = the remembered working model first, then this key's own
     // discovered models, then the static fallback chain.
+    // v4.3.9 CLASSIC FIX: an explicit choice is now tried FIRST but is no
+    // longer the ONLY candidate — the mandated MODEL_CHAIN follows it
+    // (duplicates skipped), so one busy/retired pick can never strand a
+    // generation or the key test on a single model again. In auto mode
+    // the chain likewise comes before the remaining discovered models:
+    // the chain is the known-live order, discovery extras are a bonus.
     async function getModelCandidates() {
       const sel = document.getElementById("geminiModelSelect")?.value
         || localStorage.getItem("flow_studio_model_choice") || "auto";
-      if (sel && sel !== "auto") return [sel];
+      if (sel && sel !== "auto") {
+        const list = [sel];
+        for (const m of MODEL_CHAIN) if (!list.includes(m)) list.push(m);
+        return list;
+      }
       const merged = [];
       const push = (m) => { if (m && !merged.includes(m)) merged.push(m); };
       push(localStorage.getItem("flow_studio_key_model"));
+      MODEL_CHAIN.forEach(push);
       const apiKey = getApiKey();
       if (apiKey) {
-        try { (await discoverGeminiModels(apiKey)).forEach(push); } catch (e) { /* offline/bad key — static chain below still applies */ }
+        try { (await discoverGeminiModels(apiKey)).forEach(push); } catch (e) { /* offline/bad key — static chain above still applies */ }
       }
-      MODEL_CHAIN.forEach(push);
       return merged;
     }
 
@@ -4567,6 +4584,12 @@
     async function getCodeModelCandidates() {
       const list = await getModelCandidates();
       if (list.length <= 1) return list;
+      // v4.3.9: an explicit Settings pick keeps its place at the front —
+      // getModelCandidates already appended the mandated chain behind it
+      // in order, so the strong-first reshuffle below is auto-mode only.
+      const selChoice = document.getElementById("geminiModelSelect")?.value
+        || localStorage.getItem("flow_studio_model_choice") || "auto";
+      if (selChoice && selChoice !== "auto") return list;
       const strong = list.filter(m => !/lite/i.test(m));
       const lite = list.filter(m => /lite/i.test(m));
       let ordered = [...strong, ...lite];
@@ -4596,16 +4619,20 @@
       let fails = 0;
       let quotaFails = 0;
       // v2.2: candidates come from live discovery for THIS key first.
-      // v4.3.5: keep the check fast — at most 4 candidates, models known
-      // quota-dead today go last, and every attempt has a 12s timeout so
-      // one hanging server cannot stall activation.
+      // v4.3.5: keep the check fast — models known quota-dead today go
+      // last, and every attempt has a 12s timeout so one hanging server
+      // cannot stall activation.
+      // v4.3.9: the cap is 6 so the walk covers the user's pick PLUS the
+      // whole 5-model fallback chain — a 503 on the first-choice model
+      // (gemini-3.1-flash-lite "high demand", real test 2026-12-08) must
+      // end at a working model, not at "key not working".
       let candidates = await getModelCandidates();
       const dead = quotaDeadModels();
       if (dead.length) {
         const alive = candidates.filter(m => !dead.includes(m));
         if (alive.length) candidates = alive;
       }
-      candidates = candidates.slice(0, 4);
+      candidates = candidates.slice(0, 6);
       for (const model of candidates) {
         try {
           const ctl = new AbortController();
@@ -4779,17 +4806,26 @@
       let sawQuota = false;
       for (const model of await getModelCandidates()) {
         try {
-          const res = await fetch(geminiUrl(model, apiKey), {
-            method: "POST",
-            headers: geminiHeaders(apiKey),
-            body: JSON.stringify({
-              contents: [{ parts }],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.4
-              }
-            })
-          });
+          // v4.3.9: 45s per-attempt timeout — a model that never answers
+          // must not hang the call; the abort falls through to the next
+          // candidate in the chain (see the catch below).
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 45000);
+          let res;
+          try {
+            res = await fetch(geminiUrl(model, apiKey), {
+              method: "POST",
+              headers: geminiHeaders(apiKey),
+              signal: ctl.signal,
+              body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig: {
+                  responseMimeType: "application/json",
+                  temperature: 0.4
+                }
+              })
+            });
+          } finally { clearTimeout(timer); }
 
           if (!res.ok) {
             const errText = await res.text();
@@ -4837,6 +4873,11 @@
           if (keyStatus.model !== model) setKeyStatus(keyStatus.status === "unset" ? "valid" : keyStatus.status, "", model);
           return parseGeminiJSON(rawText);
         } catch (err) {
+          if (err && err.name === "AbortError") {
+            // v4.3.9: this model hung past the timeout — next candidate.
+            lastError = new Error(`Model ${model} timed out`);
+            continue;
+          }
           if (err instanceof TypeError) {
             // Network-level failure (offline / DNS)
             setKeyStatus("offline");
@@ -4865,6 +4906,21 @@
     //  - the model that answers successfully is remembered as the code
     //    model (flow_studio_code_model) and goes first next time.
     // An optional imageDataUrl attaches one image part (Reference mode).
+    // v4.3.9 CLASSIC FIX — the fallback chain around every attempt below:
+    //  - candidates now always include the mandated MODEL_CHAIN behind
+    //    the user's pick (see getModelCandidates), so 503 "high demand" /
+    //    overload / 429 / timeout / network failure on one model moves
+    //    to the next instead of ending the generation;
+    //  - every attempt has a hard timeout (60s Code Mode, 30s classic) —
+    //    a hanging model can no longer spin the UI forever, and the
+    //    total wait is bounded by candidates × timeout;
+    //  - fatal key errors (400/401/403 API-key style) still stop the
+    //    chain immediately, exactly as before.
+    // While a code generation runs, the caller installs codeGenStatusHook
+    // to surface "Trying <model>…" on its button; lastCodeModel records
+    // which model actually produced the accepted code ("AI code by …").
+    let codeGenStatusHook = null;
+    let lastCodeModel = null;
     async function callGeminiText(promptText, { maxOutputTokens = 16384, strongFirst = false, imageDataUrl = null } = {}) {
       const apiKey = getApiKey();
       if (!apiKey) {
@@ -4878,15 +4934,26 @@
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       let lastError = null;
       let sawQuota = false;
+      let networkFails = 0;
       const candidates = strongFirst ? await getCodeModelCandidates() : await getModelCandidates();
       for (const model of candidates) {
+        if (strongFirst && codeGenStatusHook) {
+          try { codeGenStatusHook(model); } catch (e) { /* a broken status hook must never break generation */ }
+        }
         const maxTries = strongFirst ? 3 : 1;
         for (let tryN = 1; tryN <= maxTries; tryN++) {
           let res;
+          // v4.3.9: per-attempt timeout. Code answers legitimately take
+          // 25–35s on the big models, so 60s leaves headroom — but a
+          // model still silent after that is abandoned for the next
+          // candidate instead of spinning forever.
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), strongFirst ? 60000 : 30000);
           try {
             res = await fetch(geminiUrl(model, apiKey), {
               method: "POST",
               headers: geminiHeaders(apiKey),
+              signal: ctl.signal,
               body: JSON.stringify({
                 contents: [{ parts }],
                 generationConfig: {
@@ -4896,10 +4963,26 @@
               })
             });
           } catch (netErr) {
-            // fetch itself threw → no connectivity
-            setKeyStatus("offline");
-            throw new Error("No internet connection.");
-          }
+            if (netErr && netErr.name === "AbortError") {
+              // Timed out — do not re-try a model that just hung for
+              // the full timeout; move straight to the next candidate.
+              lastError = new Error(`Model ${model} timed out`);
+              break;
+            }
+            if (!strongFirst) {
+              // fetch itself threw → no connectivity (the classic path
+              // keeps its exact old behaviour)
+              setKeyStatus("offline");
+              throw new Error("No internet connection.");
+            }
+            // Code Mode: a network-level failure can be this endpoint's
+            // problem — record it and try the next candidate. The
+            // offline error is thrown only when EVERY candidate failed
+            // this way (handled after the loop).
+            networkFails++;
+            lastError = new Error("No internet connection.");
+            break;
+          } finally { clearTimeout(timer); }
 
           if (!res.ok) {
             const errText = await res.text();
@@ -4942,6 +5025,8 @@
           }
           if (keyStatus.model !== model) setKeyStatus(keyStatus.status === "unset" ? "valid" : keyStatus.status, "", model);
           if (strongFirst) {
+            lastCodeModel = model;
+            window.__lastCodeModel = model;
             try { localStorage.setItem("flow_studio_code_model", model); } catch (e) { /* best-effort */ }
           }
           return rawText;
@@ -4952,6 +5037,11 @@
         const quotaErr = new Error("Gemini API error (429): quota exceeded on every available model");
         quotaErr.quotaExhausted = true;
         throw quotaErr;
+      }
+      if (networkFails > 0 && networkFails >= candidates.length) {
+        // Every candidate failed at the network level — that IS offline.
+        setKeyStatus("offline");
+        throw new Error("No internet connection.");
       }
       setKeyStatus("model");
       throw lastError || new Error("No Gemini model available");
@@ -5402,6 +5492,8 @@ Composing screens and data displays: when the description asks for a screen, pan
       let failCode = null;
       lastCodeFailKind = null;
       window.__lastCodeFailKind = null;
+      lastCodeModel = null; // v4.3.9: no stale "AI code by …" from a previous run
+      window.__lastCodeModel = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         let rawText;
         try {
@@ -5812,6 +5904,13 @@ User prompt: ${prompt}`;
 
       btn.disabled = true;
       btn.innerHTML = `<span class="spinner"></span> Generating loop...`;
+      // v4.3.9: honest progress — while the fallback chain walks, the
+      // button names the model currently being tried instead of showing
+      // an anonymous endless spinner; and no stale model note survives
+      // into this run.
+      lastCodeModel = null;
+      window.__lastCodeModel = null;
+      codeGenStatusHook = (m) => { btn.innerHTML = `<span class="spinner"></span> Trying ${m}…`; };
 
       const systemInstruction = buildMotionInstruction(prompt);
 
@@ -5875,7 +5974,7 @@ User prompt: ${prompt}`;
         updateSeedUI();
         updatePreviewAspect();
         await saveCurrentCreation(prompt);
-        showToast(`Created: ${state.params.title}`);
+        showToast(lastCodeModel ? `Created: ${state.params.title} — AI code by ${lastCodeModel}` : `Created: ${state.params.title}`);
       } catch (err) {
         console.error(err);
         state.lastMeta = null; // v4.3: fresh fallback creation — no stale metadata
@@ -5894,6 +5993,7 @@ User prompt: ${prompt}`;
         await saveCurrentCreation(prompt);
         showToast(`AI failed (${err.message}) — built with the built-in engine`);
       } finally {
+        codeGenStatusHook = null;
         btn.disabled = false;
         btn.innerHTML = `<span>✨ Create motion</span>`;
       }
@@ -5909,6 +6009,7 @@ User prompt: ${prompt}`;
 
       btn.disabled = true;
       btn.textContent = "Applying change...";
+      codeGenStatusHook = (m) => { btn.textContent = `Trying ${m}…`; }; // v4.3.9: same honest progress as Create
 
       const refinePrompt = `Update these seamless animation parameters based on the user's change request.
 Current parameters JSON: ${JSON.stringify(state.params)}
@@ -5945,10 +6046,11 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
         updatePreviewAspect();
         await saveCurrentCreation(document.getElementById("promptInput").value.trim() + " | " + changeReq);
         document.getElementById("refineInput").value = "";
-        showToast("Refinement applied!");
+        showToast(lastCodeModel ? `Refinement applied! — AI code by ${lastCodeModel}` : "Refinement applied!");
       } catch (err) {
         showToast(`Refine error: ${err.message}`);
       } finally {
+        codeGenStatusHook = null;
         btn.disabled = false;
         btn.textContent = "Apply change";
       }
